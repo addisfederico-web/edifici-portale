@@ -9,9 +9,13 @@ on:
       parti:
         description: "Numero di parti in cui dividere il lavoro"
         default: "60"
+      edifici_run:
+        description: "Id dell'esecuzione di edifici.yml da cui prendere i pezzi del file DBSM (impronte)"
+        required: true
 
 permissions:
   contents: write
+  actions: read
 
 env:
   RELEASE: edifici-lidar
@@ -31,8 +35,43 @@ jobs:
           name: piano
           path: lavoro/
 
-  parte:
+  impronte:
     needs: piano
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy shapely pyproj pyogrio requests
+      - uses: actions/download-artifact@v5
+        with:
+          name: piano
+          path: lavoro
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: pezzo-*
+          path: /home/runner/pezzi
+          merge-multiple: true
+          run-id: ${{ inputs.edifici_run }}
+          github-token: ${{ github.token }}
+      - name: Ricomponi il file DBSM
+        run: |
+          for f in $(ls /home/runner/pezzi/pezzo_* | sort); do cat "$f" >> /home/runner/dbsm.gpkg; rm "$f"; done
+          ls -l /home/runner/dbsm.gpkg
+      - name: Impronte per parte
+        run: python lidar.py impronte /home/runner/dbsm.gpkg
+      - name: Salva nella release
+        run: |
+          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Edifici: altezze LiDAR" \
+            --notes "Altezze degli edifici dal LiDAR del Piano Straordinario di Telerilevamento Ambientale (Ministero dell'Ambiente e della Sicurezza Energetica, CC BY 4.0), una parte per file."
+          gh release upload "$RELEASE" lavoro/impronte/*.fgb --clobber
+
+  parte:
+    needs: [piano, impronte]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     strategy:
@@ -43,9 +82,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       MAX_SECONDI: "18000"
-      CPL_VSIL_CURL_CHUNK_SIZE: "1048576"
-      GDAL_HTTP_MAX_RETRY: "5"
-      GDAL_HTTP_RETRY_DELAY: "10"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -60,6 +96,8 @@ jobs:
         run: |
           n=$(printf %03d ${{ matrix.k }})
           gh release download "$RELEASE" -p "lidar_parte_$n.*" -D lavoro 2>/dev/null || true
+          gh release download "$RELEASE" -p "impronte_$n.fgb" -D lavoro --clobber
+          echo "IMPRONTE=lavoro/impronte_$n.fgb" >> "$GITHUB_ENV"
           ls -l lavoro
       - name: Calcola le altezze (parte ${{ matrix.k }})
         run: python lidar.py parte ${{ matrix.k }}

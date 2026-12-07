@@ -146,7 +146,13 @@ MIN_ALTEZZA = 2.0   # m sul terreno: sotto, il pixel non è edificio
 def blocchi(tavole: list[dict]) -> dict[str, list[dict]]:
     """Riquadri raggruppati in blocchi di 0,1 x 0,1 gradi."""
     out = defaultdict(list)
-    for t in tavole:
+    unici = {}
+    for t in tavole:  # una tavola può comparire in più rilievi: si tiene il più recente
+        d = re.sub(r"\D", "", (t.get("data") or "").split("-")[-1])[:6]
+        chiave_d = (d[:2] if d else "00") + d[2:]
+        if t["tavola"] not in unici or chiave_d > unici[t["tavola"]][0]:
+            unici[t["tavola"]] = (chiave_d, t)
+    for _, t in unici.values():
         x, y = float(t["x1"]), float(t["y3"])
         out[f"{math.floor(x * 10 + 1e-6)}_{math.floor(y * 10 + 1e-6)}"].append(t)
     return out
@@ -171,26 +177,53 @@ def piano(n_parti: int) -> int:
     return 0
 
 
+IMPRONTE = os.environ.get("IMPRONTE", "")  # file locale con le impronte della parte (FlatGeobuf, EPSG:3035)
+
+
 def impronte(x0, y0, x1, y1):
-    """Edifici del DBSM nel rettangolo (gradi): id, geometria in EPSG:3035."""
+    """Edifici del DBSM nel rettangolo (gradi): id, geometria in EPSG:3035 (dal file locale IMPRONTE)."""
     import pyogrio.raw
     import shapely
     from pyproj import Transformer
     a = Transformer.from_crs(4326, 3035, always_xy=True)
     xs, ys = a.transform([x0, x1, x0, x1], [y0, y0, y1, y1])
-    for tentativo in range(5):
-        try:
-            meta, _, geom, campi = pyogrio.raw.read(DBSM, columns=["unique_id"],
-                                                    bbox=(min(xs), min(ys), max(xs), max(ys)))
-            break
-        except Exception as e:  # noqa: BLE001
-            print(f"  lettura impronte: {e}")
-            time.sleep(30 * (tentativo + 1))
-    else:
-        return [], []
+    meta, _, geom, campi = pyogrio.raw.read(IMPRONTE, columns=["unique_id"],
+                                            bbox=(min(xs), min(ys), max(xs), max(ys)))
     if geom is None or len(geom) == 0:
         return [], []
-    return list(campi[0]), shapely.from_wkb(geom)
+    ids, primo = np.unique(np.asarray(campi[0], dtype=object).astype(str), return_index=True)  # senza doppioni
+    return list(ids), shapely.from_wkb(np.asarray(geom, dtype=object)[primo])
+
+
+def estrai_impronte(gpkg: str) -> int:
+    """Dal file DBSM locale, un FlatGeobuf di impronte per ogni parte (solo i blocchi con rilievo LiDAR)."""
+    import pyogrio
+    import pyogrio.raw
+    from pyproj import Transformer
+    parti = json.load(open("lavoro/parti.json"))
+    a = Transformer.from_crs(4326, 3035, always_xy=True)
+    info = pyogrio.read_info(gpkg)
+    os.makedirs("lavoro/impronte", exist_ok=True)
+    t0 = time.time()
+    for k, chiavi in enumerate(parti):
+        uscita = f"lavoro/impronte/impronte_{k:03d}.fgb"
+        if os.path.exists(uscita):
+            os.remove(uscita)
+        n = 0
+        for chiave in chiavi:
+            bx, by = (int(v) / 10 for v in chiave.split("_"))
+            xs, ys = a.transform([bx, bx + 0.1, bx, bx + 0.1], [by, by, by + 0.1, by + 0.1])
+            meta, _, geom, campi = pyogrio.raw.read(gpkg, columns=["unique_id"],
+                                                    bbox=(min(xs) - 200, min(ys) - 200, max(xs) + 200, max(ys) + 200))
+            if geom is None or len(geom) == 0:
+                continue
+            pyogrio.raw.write(uscita, geom, campi, ["unique_id"], driver="FlatGeobuf", crs="EPSG:3035",
+                              geometry_type="MultiPolygon" if "Multi" in str(meta.get("geometry_type")) else
+                              meta.get("geometry_type") or "Polygon", append=os.path.exists(uscita),
+                              promote_to_multi=False)
+            n += len(geom)
+        print(f"  parte {k}: {n} impronte ({time.time() - t0:.0f} s)", flush=True)
+    return 0
 
 
 def statistiche(valori_ndsm, valori_dtm, attesi):
@@ -283,7 +316,8 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
             risoluzione[k] = round(math.sqrt(px_m2), 2)
             data_k[k] = t["data"]
         for p in f.values():
-            os.remove(p)
+            if os.path.exists(p):
+                os.remove(p)
     righe = []
     for k, parti in pixel.items():
         attesi = aree[k] / (risoluzione[k] ** 2)
@@ -340,6 +374,8 @@ if __name__ == "__main__":
     comando = sys.argv[1] if len(sys.argv) > 1 else "prova"
     if comando == "piano":
         sys.exit(piano(int(sys.argv[sys.argv.index("--parti") + 1]) if "--parti" in sys.argv else 60))
+    if comando == "impronte":
+        sys.exit(estrai_impronte(sys.argv[2]))
     if comando == "parte":
         sys.exit(parte(int(sys.argv[2])))
     sys.exit({"prova": prova, "elenco": lambda: (elenco(), 0)[1]}[comando]())
