@@ -4,19 +4,38 @@ dell'Ambiente e della Sicurezza Energetica (MASE), rilievi 2008-2014 a 1 m (alcu
 I file si ottengono dal portale https://sim.mase.gov.it/pst/ (download banca dati PST): si chiede un insieme
 di riquadri ("tavole" di 0,01 x 0,01 gradi del grigliato 1x1), il server prepara i file e ne restituisce i link.
 
+Per ogni edificio del DBSM nell'area dei rilievi: altezza sul terreno (nDSM = DSM primo impulso - DTM) calcolata
+sui pixel interni all'impronta (ristretta di 0,6 m per escludere i bordi):
+  altezza_lidar_m       90° percentile dell'nDSM (colmo/parte più alta del tetto, esclusi camini e antenne isolati)
+  altezza_gronda_m      25° percentile (parte più bassa della copertura, vicina alla gronda nei tetti a falde)
+  altezza_mediana_m     mediana
+  quota_terreno_m       quota media del terreno sotto l'edificio (DTM, m s.l.m.)
+  copertura             quota dell'impronta coperta da pixel validi
+  presente              si se oltre metà dei pixel è più alta di 2 m sul terreno; no se l'edificio non c'era
+                        ancora al momento del rilievo (o è stato demolito/ricostruito): in quel caso l'altezza
+                        LiDAR non si usa
+  data_rilievo, risoluzione_m
+
 Uso:
   python lidar.py prova                  scarica DSM e DTM di un riquadro di Roma e ne mostra il contenuto
   python lidar.py elenco                 elenco dei riquadri con rilievo -> lavoro/tavole_pst.csv
+  python lidar.py piano --parti N        divide i blocchi di 0,1 gradi in N parti -> lavoro/parti.json
+  python lidar.py parte K                elabora la parte K -> lavoro/lidar_parte_K.csv.gz
 """
 from __future__ import annotations
 
 import csv
 import json
+import math
 import os
+import re
 import sys
 import time
+import zipfile
+from collections import defaultdict
 from urllib.parse import urlparse
 
+import numpy as np
 import requests
 
 PORTALE = "https://sim.mase.gov.it"
@@ -117,6 +136,210 @@ def prova() -> int:
     return 0
 
 
+DBSM = ("/vsicurl/https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/per-country/"
+        "dbsm-italy-R2025.gpkg")
+LOTTO = 25          # riquadri per richiesta al portale
+RESTRINGI = 0.6     # m: si escludono i pixel sul bordo dell'impronta
+MIN_ALTEZZA = 2.0   # m sul terreno: sotto, il pixel non è edificio
+
+
+def blocchi(tavole: list[dict]) -> dict[str, list[dict]]:
+    """Riquadri raggruppati in blocchi di 0,1 x 0,1 gradi."""
+    out = defaultdict(list)
+    for t in tavole:
+        x, y = float(t["x1"]), float(t["y3"])
+        out[f"{math.floor(x * 10 + 1e-6)}_{math.floor(y * 10 + 1e-6)}"].append(t)
+    return out
+
+
+def piano(n_parti: int) -> int:
+    tavole = list(csv.DictReader(open("lavoro/tavole_pst.csv", encoding="utf-8")))
+    b = blocchi(tavole)
+    # parti con un numero simile di riquadri
+    parti = [[] for _ in range(n_parti)]
+    pesi = [0] * n_parti
+    for chiave, tt in sorted(b.items(), key=lambda kv: -len(kv[1])):
+        i = pesi.index(min(pesi))
+        parti[i].append(chiave)
+        pesi[i] += len(tt)
+    with open("lavoro/parti.json", "w") as f:
+        json.dump(parti, f)
+    print(f"{len(tavole)} riquadri in {len(b)} blocchi, {n_parti} parti da circa {max(pesi)} riquadri")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"parti={json.dumps(list(range(n_parti)))}\n")
+    return 0
+
+
+def impronte(x0, y0, x1, y1):
+    """Edifici del DBSM nel rettangolo (gradi): id, geometria in EPSG:3035."""
+    import pyogrio.raw
+    import shapely
+    from pyproj import Transformer
+    a = Transformer.from_crs(4326, 3035, always_xy=True)
+    xs, ys = a.transform([x0, x1, x0, x1], [y0, y0, y1, y1])
+    for tentativo in range(5):
+        try:
+            meta, _, geom, campi = pyogrio.raw.read(DBSM, columns=["unique_id"],
+                                                    bbox=(min(xs), min(ys), max(xs), max(ys)))
+            break
+        except Exception as e:  # noqa: BLE001
+            print(f"  lettura impronte: {e}")
+            time.sleep(30 * (tentativo + 1))
+    else:
+        return [], []
+    if geom is None or len(geom) == 0:
+        return [], []
+    return list(campi[0]), shapely.from_wkb(geom)
+
+
+def statistiche(valori_ndsm, valori_dtm, attesi):
+    v = valori_ndsm[np.isfinite(valori_ndsm)]
+    if len(v) == 0:
+        return None
+    alto = float((v > MIN_ALTEZZA).mean())
+    return {"altezza_lidar_m": round(float(np.percentile(v, 90)), 1),
+            "altezza_gronda_m": round(float(np.percentile(v, 25)), 1),
+            "altezza_mediana_m": round(float(np.median(v)), 1),
+            "quota_terreno_m": round(float(np.nanmean(valori_dtm)), 1),
+            "copertura": round(min(1.0, len(v) / max(attesi, 1)), 2),
+            "presente": "si" if alto >= 0.5 else "no"}
+
+
+def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
+    import rasterio
+    import shapely
+    from pyproj import Transformer
+    from rasterio.features import rasterize
+    bx, by = (int(v) / 10 for v in chiave.split("_"))
+    ids, geoms = impronte(bx, by, bx + 0.1, by + 0.1)
+    if not ids:
+        return []
+    verso4326 = Transformer.from_crs(3035, 4326, always_xy=True)
+    centri = shapely.centroid(geoms)
+    cx, cy = verso4326.transform(shapely.get_x(centri), shapely.get_y(centri))
+    dentro = (np.asarray(cx) >= bx) & (np.asarray(cx) < bx + 0.1) & (np.asarray(cy) >= by) & (np.asarray(cy) < by + 0.1)
+    ids = [i for i, d in zip(ids, dentro) if d]
+    geoms = geoms[dentro]
+    if not ids:
+        return []
+    ridotte = shapely.buffer(geoms, -RESTRINGI)
+    ridotte = np.where(shapely.is_empty(ridotte), geoms, ridotte)  # edifici piccoli: impronta intera
+    g4326 = shapely.transform(ridotte, lambda xy: np.column_stack(verso4326.transform(xy[:, 0], xy[:, 1])))
+    aree = shapely.area(ridotte)
+    albero = shapely.STRtree(g4326)
+    # solo i riquadri che contengono edifici
+    utili = [t for t in tavole if len(albero.query(shapely.box(float(t["x1"]), float(t["y3"]),
+                                                               float(t["x3"]), float(t["y1"]))))]
+    if not utili:
+        return []
+    file = {}  # tavola -> {dsm: percorso, dtm: percorso}
+    for i in range(0, len(utili), LOTTO):
+        gruppo = utili[i:i + LOTTO]
+        for prodotto in PRODOTTI:
+            sid = richiedi(prodotto, gruppo)
+            for u in attendi(sid) if sid else []:
+                z = scarica(u, os.path.join(cartella, prodotto))
+                if not z:
+                    continue
+                with zipfile.ZipFile(z) as zz:
+                    for n in zz.namelist():
+                        if n.lower().endswith((".tif", ".tiff")):
+                            zz.extract(n, os.path.join(cartella, prodotto))
+                            tav = re.search(r"([A-D]\d{8}_\d{4})", n)
+                            if tav:
+                                file.setdefault(tav.group(1), {})[prodotto] = os.path.join(cartella, prodotto, n)
+                os.remove(z)
+    pixel = defaultdict(list)
+    pixel_dtm = defaultdict(list)
+    risoluzione, data_k = {}, {}
+    for t in utili:
+        f = file.get(t["tavola"], {})
+        if "dsm" not in f or "dtm" not in f:
+            continue
+        with rasterio.open(f["dsm"]) as a, rasterio.open(f["dtm"]) as b:
+            dsm = a.read(1, masked=True).filled(np.nan).astype("float32")
+            dtm = b.read(1, masked=True).filled(np.nan).astype("float32")
+            if dsm.shape != dtm.shape:
+                continue
+            trasf, forma, limiti = a.transform, a.shape, a.bounds
+            px_m2 = abs(trasf.a) * 111320 * math.cos(math.radians(float(t["y3"]))) * abs(trasf.e) * 110574
+        idx = albero.query(shapely.box(*limiti))
+        if len(idx) == 0:
+            continue
+        etichette = rasterize(((g4326[k], int(k) + 1) for k in idx), out_shape=forma, transform=trasf,
+                              fill=0, dtype="int32", all_touched=False)
+        sel = etichette > 0
+        lab = etichette[sel] - 1
+        nd = (dsm - dtm)[sel]
+        tr = dtm[sel]
+        ordine = np.argsort(lab, kind="stable")
+        lab, nd, tr = lab[ordine], nd[ordine], tr[ordine]
+        confini = np.flatnonzero(np.diff(lab)) + 1
+        for pezzo_l, pezzo_n, pezzo_t in zip(np.split(lab, confini), np.split(nd, confini), np.split(tr, confini)):
+            k = int(pezzo_l[0])
+            pixel[k].append(pezzo_n)
+            pixel_dtm[k].append(pezzo_t)
+            risoluzione[k] = round(math.sqrt(px_m2), 2)
+            data_k[k] = t["data"]
+        for p in f.values():
+            os.remove(p)
+    righe = []
+    for k, parti in pixel.items():
+        attesi = aree[k] / (risoluzione[k] ** 2)
+        st = statistiche(np.concatenate(parti), np.concatenate(pixel_dtm[k]), attesi)
+        if st is None:
+            continue
+        righe.append({"id": ids[k], **st, "risoluzione_m": risoluzione[k],
+                      "data_rilievo": data_k.get(k, "")})
+    return righe
+
+
+def parte(k: int) -> int:
+    """Elabora i blocchi della parte k. Riprende da dove era arrivata un'esecuzione precedente se trova in lavoro/
+    i file della parte (righe già calcolate e blocchi già fatti, scaricati dalla release)."""
+    import gzip
+    parti = json.load(open("lavoro/parti.json"))
+    tavole = list(csv.DictReader(open("lavoro/tavole_pst.csv", encoding="utf-8")))
+    b = blocchi(tavole)
+    uscita = f"lavoro/lidar_parte_{k:03d}.csv.gz"
+    fatti_p = f"lavoro/lidar_parte_{k:03d}.blocchi.txt"
+    campi = ["id", "altezza_lidar_m", "altezza_gronda_m", "altezza_mediana_m", "quota_terreno_m", "copertura",
+             "presente", "risoluzione_m", "data_rilievo", "blocco"]
+    vecchie = []
+    if os.path.exists(uscita):
+        with gzip.open(uscita, "rt", encoding="utf-8") as f:
+            vecchie = list(csv.DictReader(f))
+    fatti = set(open(fatti_p).read().split()) if os.path.exists(fatti_p) else set()
+    da_fare = [c for c in parti[k] if c not in fatti]
+    print(f"Parte {k}: {len(parti[k])} blocchi, già fatti {len(fatti)}, da fare {len(da_fare)}")
+    t0 = time.time()
+    n = 0
+    with gzip.open(uscita + ".tmp", "wt", newline="", encoding="utf-8") as f, open(fatti_p, "a") as ff:
+        w = csv.DictWriter(f, fieldnames=campi)
+        w.writeheader()
+        w.writerows(vecchie)
+        for i, chiave in enumerate(da_fare):
+            if time.time() - t0 > float(os.environ.get("MAX_SECONDI", "18000")):
+                print(f"Tempo finito: {i} blocchi su {len(da_fare)} (i restanti alla prossima esecuzione)")
+                break
+            righe = elabora_blocco(chiave, b[chiave], "/tmp/lidar")
+            for r in righe:
+                w.writerow({**r, "blocco": chiave})
+            ff.write(chiave + "\n")
+            ff.flush()
+            n += len(righe)
+            print(f"  blocco {chiave}: {len(b[chiave])} riquadri, {len(righe)} edifici ({time.time() - t0:.0f} s)",
+                  flush=True)
+    os.replace(uscita + ".tmp", uscita)
+    print(f"Parte {k}: {n} edifici nuovi in {time.time() - t0:.0f} s")
+    return 0
+
+
 if __name__ == "__main__":
     comando = sys.argv[1] if len(sys.argv) > 1 else "prova"
+    if comando == "piano":
+        sys.exit(piano(int(sys.argv[sys.argv.index("--parti") + 1]) if "--parti" in sys.argv else 60))
+    if comando == "parte":
+        sys.exit(parte(int(sys.argv[2])))
     sys.exit({"prova": prova, "elenco": lambda: (elenco(), 0)[1]}[comando]())

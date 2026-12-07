@@ -1,0 +1,73 @@
+name: Altezze LiDAR (PST Ministero dell'Ambiente)
+
+# Avvio manuale. Scarica DSM e DTM LiDAR del Piano Straordinario di Telerilevamento solo dove ci sono edifici e
+# calcola l'altezza di ogni edificio. Il lavoro è diviso in parti; ogni parte salva il risultato nella release
+# "edifici-lidar" e, se il tempo non basta, una nuova esecuzione riprende da dove era arrivata.
+on:
+  workflow_dispatch:
+    inputs:
+      parti:
+        description: "Numero di parti in cui dividere il lavoro"
+        default: "60"
+
+permissions:
+  contents: write
+
+env:
+  RELEASE: edifici-lidar
+
+jobs:
+  piano:
+    runs-on: ubuntu-latest
+    outputs:
+      parti: ${{ steps.p.outputs.parti }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install -q requests numpy
+      - id: p
+        run: python lidar.py elenco && python lidar.py piano --parti ${{ inputs.parti }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: piano
+          path: lavoro/
+
+  parte:
+    needs: piano
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 15
+      matrix:
+        k: ${{ fromJson(needs.piano.outputs.parti) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MAX_SECONDI: "18000"
+      CPL_VSIL_CURL_CHUNK_SIZE: "1048576"
+      GDAL_HTTP_MAX_RETRY: "5"
+      GDAL_HTTP_RETRY_DELAY: "10"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests numpy shapely pyproj pyogrio rasterio
+      - uses: actions/download-artifact@v5
+        with:
+          name: piano
+          path: lavoro
+      - name: Riprendi da un'esecuzione precedente
+        run: |
+          n=$(printf %03d ${{ matrix.k }})
+          gh release download "$RELEASE" -p "lidar_parte_$n.*" -D lavoro 2>/dev/null || true
+          ls -l lavoro
+      - name: Calcola le altezze (parte ${{ matrix.k }})
+        run: python lidar.py parte ${{ matrix.k }}
+      - name: Salva nella release
+        if: always()
+        run: |
+          n=$(printf %03d ${{ matrix.k }})
+          [ -f "lavoro/lidar_parte_$n.csv.gz" ] || exit 0
+          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Edifici: altezze LiDAR" \
+            --notes "Altezze degli edifici dal LiDAR del Piano Straordinario di Telerilevamento Ambientale (Ministero dell'Ambiente e della Sicurezza Energetica, CC BY 4.0), una parte per file."
+          gh release upload "$RELEASE" "lavoro/lidar_parte_$n.csv.gz" "lavoro/lidar_parte_$n.blocchi.txt" --clobber
