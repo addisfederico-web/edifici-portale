@@ -1,0 +1,54 @@
+name: Esplora fonte edifici (DBSM)
+
+# Avvio manuale: scarica il file DBSM dell'Italia e mostra struttura e campioni nel log,
+# per preparare l'elaborazione completa.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  esplora:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Spazio su disco
+        run: df -h / /mnt
+
+      - name: Installa GDAL
+        run: sudo apt-get update -q && sudo apt-get install -y -q gdal-bin sqlite3 >/dev/null && ogrinfo --version
+
+      - name: Scarica DBSM Italia
+        run: |
+          base=https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025
+          nome=$(curl -s "$base/per-country/" | grep -o 'href="[^"]*italy[^"]*\.gpkg"' | head -1 | cut -d'"' -f2)
+          echo "File: $nome"
+          sudo mkdir -p /mnt/dbsm && sudo chown "$USER" /mnt/dbsm
+          curl -s "$base/" | grep -o 'href="[^"]*"' | head -20
+          curl -s "$base/copyright.txt"; echo
+          time curl -sS --retry 5 -C - -o /mnt/dbsm/italia.gpkg "$base/per-country/$nome"
+          ls -l /mnt/dbsm
+
+      - name: Struttura
+        run: |
+          f=/mnt/dbsm/italia.gpkg
+          sqlite3 "$f" "select table_name, data_type, srs_id from gpkg_contents;"
+          sqlite3 "$f" "select table_name, column_name, geometry_type_name from gpkg_geometry_columns;"
+          for t in $(sqlite3 "$f" "select table_name from gpkg_contents;"); do
+            echo "=== $t"
+            sqlite3 -header "$f" "pragma table_info('$t');"
+            sqlite3 -header "$f" "select count(*) from \"$t\";"
+            sqlite3 -header -separator ' | ' "$f" "select * from \"$t\" limit 5;" | cut -c1-600
+          done
+          ogrinfo -so -al "$f" | head -80
+
+      - name: Statistiche delle colonne numeriche e di testo
+        run: |
+          f=/mnt/dbsm/italia.gpkg
+          t=$(sqlite3 "$f" "select table_name from gpkg_contents where data_type='features' limit 1;")
+          for c in $(sqlite3 "$f" "select name from pragma_table_info('$t') where type not like '%BLOB%' and type not in ('POLYGON','MULTIPOLYGON','GEOMETRY');"); do
+            echo "--- $c"
+            sqlite3 "$f" "select count(\"$c\"), min(\"$c\"), max(\"$c\"), count(distinct \"$c\") from (select \"$c\" from \"$t\" limit 2000000);"
+            sqlite3 "$f" "select \"$c\", count(*) n from (select \"$c\" from \"$t\" limit 2000000) group by 1 order by n desc limit 8;" | tr '\n' ' '; echo
+          done
