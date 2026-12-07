@@ -15,7 +15,30 @@ Il risultato sono le ore di sole diretto a cielo sereno per facciata, piano, mes
 
 Prove su casi costruiti a mano: `python test/test_esposizione.py`. Per esempio, a Roma una facciata sud isolata riceve 9,5 ore di sole a gennaio; con un palazzo di 12 m a 10 m di distanza il piano terra ne riceve 1, il 4° piano 9. In un paese di valle alpina con una cresta di 1.400 m a 3 km verso sud, il sole non arriva da dicembre a gennaio.
 
+## Edifici e altezze (`edifici.py`)
+
+Tutti gli edifici italiani (circa 26 milioni) dall'EU Digital Building Stock Model R2025 del JRC, che riunisce impronte catastali, OpenStreetMap e Microsoft Buildings. Per ogni edificio l'altezza è la prima disponibile tra:
+
+1. altezza misurata in OpenStreetMap (`height`);
+2. altezza della fonte catastale;
+3. numero di piani in OpenStreetMap × 3 m;
+4. altezza Microsoft Buildings (solo con confidenza oltre il 90%);
+5. altezza stimata dal DBSM da Urban Atlas o dal GHSL (dati satellitari, minimo circa 2,5 m).
+
+La colonna `fonte_altezza` dice quale è stata usata (`osm_altezza`, `catasto`, `osm_piani`, `microsoft`, `dbsm_stima`). Epoca di costruzione (prima del 1980, 1980-1990, …, 2010-2020) e uso (residenziale / non residenziale) sono le stime satellitari del DBSM; `anno_costruzione` è riportato quando la fonte catastale o OpenStreetMap lo indicano.
+
+| File | Contenuto |
+|---|---|
+| `dati/edifici_comuni.csv` | Per comune: numero di edifici, superficie delle impronte e dei piani (m²), altezza media, media ponderata per superficie, mediana e 90° percentile, piani medi, quota di edifici con altezza misurata, quote per uso ed epoca, potenziale fotovoltaico dei tetti (MWh/anno, stima del DBSM) |
+| `dati/stato.json` | Numero di edifici e conteggio per fonte dell'altezza |
+| Release `edifici-pmtiles` | Un file PMTiles per regione (strato `edifici`, zoom 13-15) con forma, `altezza`, `piani`, `fonte_altezza`, `epoca`, `uso`, `anno_costruzione` e codice Istat del comune, da usare con MapLibre (`fill-extrusion-height` = `altezza`) |
+
+Il comune è quello che contiene il baricentro dell'edificio (confini Istat).
+
+Workflow `edifici.yml`, avvio manuale (la fonte si aggiorna circa una volta l'anno). Il file nazionale è di 25 GB e il server del JRC concede circa 0,5 MB/s per connessione: il workflow lo scarica a pezzi da 1 GB in parallelo, lo ricompone, lo elabora e costruisce i tasselli per regione.
+
+Fonte: EU Digital Building Stock Model R2025, Joint Research Centre (CC BY 4.0); OpenStreetMap (ODbL).
+
 ## In preparazione
 
-- Impronte e altezze di tutti gli edifici italiani (EU Digital Building Stock Model R2025 del JRC, con impronte catastali; integrazione con OpenStreetMap dove ci sono altezze o numero di piani).
-- Tasselli vettoriali per la mappa 3D e facciate generate in base a numero di piani, epoca di costruzione e uso.
+- Facciate generate in base a numero di piani, epoca di costruzione e uso.
