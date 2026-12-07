@@ -1,7 +1,7 @@
 name: Esplora fonte edifici (DBSM)
 
-# Avvio manuale: scarica il file DBSM dell'Italia e mostra struttura e campioni nel log,
-# per preparare l'elaborazione completa.
+# Avvio manuale: legge struttura e campioni del file DBSM dell'Italia direttamente dal server
+# (letture parziali HTTP, senza scaricare i 23 GB) e misura la velocità di download.
 on:
   workflow_dispatch:
 
@@ -11,44 +11,31 @@ permissions:
 jobs:
   esplora:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    env:
+      URL: https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/per-country/dbsm-italy-R2025.gpkg
+      CPL_VSIL_CURL_CHUNK_SIZE: "4194304"
+      GDAL_HTTP_MAX_RETRY: "5"
+      GDAL_HTTP_RETRY_DELAY: "10"
     steps:
-      - name: Spazio su disco
-        run: df -h / /mnt
-
       - name: Installa GDAL
-        run: sudo apt-get update -q && sudo apt-get install -y -q gdal-bin sqlite3 >/dev/null && ogrinfo --version
+        run: sudo apt-get update -q && sudo apt-get install -y -q gdal-bin >/dev/null && ogrinfo --version
 
-      - name: Scarica DBSM Italia
+      - name: Intestazioni e velocità del server
         run: |
-          base=https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025
-          nome=$(curl -s "$base/per-country/" | grep -o 'href="[^"]*italy[^"]*\.gpkg"' | head -1 | cut -d'"' -f2)
-          echo "File: $nome"
-          sudo mkdir -p /mnt/dbsm && sudo chown "$USER" /mnt/dbsm
-          curl -s "$base/" | grep -o 'href="[^"]*"' | head -20
-          curl -s "$base/copyright.txt"; echo
-          time curl -sS --retry 5 -C - -o /mnt/dbsm/italia.gpkg "$base/per-country/$nome"
-          ls -l /mnt/dbsm
+          curl -sSI "$URL"
+          echo "--- 200 MB con una sola connessione"
+          curl -sS -r 0-209715199 -o /tmp/p1 -w "%{size_download} byte in %{time_total} s = %{speed_download} B/s\n" "$URL"
+          echo "--- 4 connessioni parallele da 50 MB"
+          for i in 1 2 3 4; do s=$(( (i+10) * 52428800 )); curl -sS -r $s-$((s+52428799)) -o /tmp/q$i -w "parte $i: %{speed_download} B/s\n" "$URL" & done; wait
+          curl -s "https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/Changelog_DBSMR2025.txt" | head -60
 
-      - name: Struttura
+      - name: Struttura (letture parziali)
         run: |
-          f=/mnt/dbsm/italia.gpkg
-          sqlite3 "$f" "select table_name, data_type, srs_id from gpkg_contents;"
-          sqlite3 "$f" "select table_name, column_name, geometry_type_name from gpkg_geometry_columns;"
-          for t in $(sqlite3 "$f" "select table_name from gpkg_contents;"); do
-            echo "=== $t"
-            sqlite3 -header "$f" "pragma table_info('$t');"
-            sqlite3 -header "$f" "select count(*) from \"$t\";"
-            sqlite3 -header -separator ' | ' "$f" "select * from \"$t\" limit 5;" | cut -c1-600
-          done
-          ogrinfo -so -al "$f" | head -80
-
-      - name: Statistiche delle colonne numeriche e di testo
-        run: |
-          f=/mnt/dbsm/italia.gpkg
-          t=$(sqlite3 "$f" "select table_name from gpkg_contents where data_type='features' limit 1;")
-          for c in $(sqlite3 "$f" "select name from pragma_table_info('$t') where type not like '%BLOB%' and type not in ('POLYGON','MULTIPOLYGON','GEOMETRY');"); do
-            echo "--- $c"
-            sqlite3 "$f" "select count(\"$c\"), min(\"$c\"), max(\"$c\"), count(distinct \"$c\") from (select \"$c\" from \"$t\" limit 2000000);"
-            sqlite3 "$f" "select \"$c\", count(*) n from (select \"$c\" from \"$t\" limit 2000000) group by 1 order by n desc limit 8;" | tr '\n' ' '; echo
-          done
+          time ogrinfo -ro -so -al "/vsicurl/$URL" | head -80
+          t=$(ogrinfo -ro -q "/vsicurl/$URL" | head -1 | sed 's/^[0-9]*: //; s/ (.*//')
+          echo "Tabella: $t"
+          time ogrinfo -ro -q "/vsicurl/$URL" -sql "SELECT * FROM \"$t\" LIMIT 5" | head -120
+          echo "--- Roma centro"
+          time ogrinfo -ro -q "/vsicurl/$URL" "$t" -spat 12.47 41.89 12.49 41.90 -spat_srs EPSG:4326 -fid 1 2>&1 | head -5
+          time ogrinfo -ro -q -so "/vsicurl/$URL" "$t" -spat 12.47 41.89 12.49 41.90 -spat_srs EPSG:4326 | grep -i "feature count"
