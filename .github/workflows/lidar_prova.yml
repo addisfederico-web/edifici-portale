@@ -1,0 +1,21 @@
+name: Prova LiDAR PST (temporanea)
+on:
+  workflow_dispatch:
+jobs:
+  prova:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -y -q gdal-bin unzip >/dev/null
+      - run: pip install -q requests
+      - name: Scarica un riquadro di Roma (DSM e DTM)
+        run: python lidar.py prova
+      - name: Contenuto
+        run: |
+          find prova -type f -exec ls -l {} \;
+          for z in $(find prova -name '*.zip'); do unzip -o -q "$z" -d "${z%.zip}"; done
+          find prova -type f | grep -viE '\.zip$' | head -40
+          for f in $(find prova -type f -iregex '.*\.\(tif\|tiff\|asc\|img\|xyz\)$' | head -6); do echo "=== $f"; gdalinfo -stats "$f" | grep -E "Driver|Size is|Coordinate System|PROJCRS|ID\[|Origin|Pixel Size|STATISTICS_|NoData" | head -20; done
+      - name: Elenco riquadri
+        run: python lidar.py elenco && wc -l lavoro/tavole_pst.csv && head -3 lavoro/tavole_pst.csv
