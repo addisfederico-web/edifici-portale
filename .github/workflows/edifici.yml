@@ -5,9 +5,15 @@ name: Aggiorna edifici (DBSM)
 # poi una macchina lo ricompone ed elabora, e infine i tasselli PMTiles si costruiscono per regione.
 on:
   workflow_dispatch:
+    inputs:
+      pezzi_da_run:
+        description: "Id di un'esecuzione precedente da cui riusare i pezzi già scaricati (vuoto: scarica)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 env:
   URL: https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/per-country/dbsm-italy-R2025.gpkg
@@ -35,6 +41,7 @@ jobs:
 
   pezzi:
     needs: dimensioni
+    if: inputs.pezzi_da_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -75,6 +82,7 @@ jobs:
 
   prepara:
     needs: [dimensioni, pezzi]
+    if: always() && needs.dimensioni.result == 'success' && (needs.pezzi.result == 'success' || inputs.pezzi_da_run != '')
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -91,6 +99,8 @@ jobs:
           pattern: pezzo-*
           path: /home/runner/pezzi
           merge-multiple: true
+          run-id: ${{ inputs.pezzi_da_run || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Ricomponi il file
         run: |
@@ -124,6 +134,7 @@ jobs:
 
   tasselli:
     needs: prepara
+    if: always() && needs.prepara.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:

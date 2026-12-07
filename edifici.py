@@ -7,8 +7,8 @@ Atlas o dal GHSL (raster, minimo circa 2,5 m), l'epoca di costruzione e l'uso st
 e i valori originali delle fonti (altezza e piani di OpenStreetMap, altezza EUBUCCO, altezza Microsoft).
 
 Altezza usata per ogni edificio (la prima disponibile):
-  1. altezza misurata in OpenStreetMap (tag height)
-  2. altezza della fonte catastale/EUBUCCO
+  1. altezza della cartografia regionale (EUBUCCO, rilievo aerofotogrammetrico)
+  2. altezza misurata in OpenStreetMap (tag height)
   3. numero di piani in OpenStreetMap (tag building:levels) x 3 m
   4. altezza Microsoft Buildings (solo con confidenza oltre il 90%, come la riporta il DBSM)
   5. altezza stimata dal DBSM (Urban Atlas o GHSL)
@@ -71,7 +71,7 @@ def altezze(campi: dict) -> pd.DataFrame:
     h_eub = numero(eub, "height").where(lambda x: x.between(2, 400))
     h_msb = numero(msb, "height").where(lambda x: x.between(2, 400))
     h_dbsm = pd.Series(campi["height"], dtype="float64")
-    scelte = [("osm_altezza", h_osm), ("catasto", h_eub), ("osm_piani", piani_osm * ALTEZZA_PIANO),
+    scelte = [("catasto", h_eub), ("osm_altezza", h_osm), ("osm_piani", piani_osm * ALTEZZA_PIANO),
               ("microsoft", h_msb), ("dbsm_stima", h_dbsm)]
     altezza = pd.Series(np.nan, index=osm.index)
     fonte = pd.Series("", index=osm.index, dtype="object")
