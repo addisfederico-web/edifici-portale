@@ -1,0 +1,14 @@
+{
+ "fonte": "DBSM R2025 (JRC)",
+ "edifici": 26212272,
+ "comuni": 7896,
+ "fonti_altezza": {
+  "catasto": 12442258,
+  "dbsm_stima": 10408848,
+  "microsoft": 2452628,
+  "osm_piani": 115809,
+  "osm_altezza": 792724,
+  "": 2
+ },
+ "aggiornato": "2026-12-08"
+}
