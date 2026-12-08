@@ -150,7 +150,10 @@ jobs:
           echo "IMPRONTE=lavoro/impronte_$n.fgb" >> "$GITHUB_ENV"
           ls -l lavoro
       - name: Calcola le altezze (parte ${{ matrix.k }})
-        run: python lidar.py parte ${{ matrix.k }}
+        run: |
+          # memoria e disco ogni 5 minuti nel registro
+          ( while true; do sleep 300; echo "[risorse] $(free -m | awk '/Mem:/{print $3" MB usati, "$7" MB disponibili"}'), disco libero $(df -h / | awk 'NR==2{print $4}')"; done ) &
+          python lidar.py parte ${{ matrix.k }}
       - name: Salva nella release
         if: always()
         run: |
