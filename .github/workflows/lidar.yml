@@ -35,9 +35,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       parti: ${{ steps.p.outputs.parti }}
+      portale: ${{ steps.portale.outputs.portale }}
     steps:
       - uses: actions/checkout@v7
       - run: pip install -q requests numpy
+      - id: portale
+        name: Il portale del Ministero risponde?
+        run: pip install -q requests numpy urllib3 && python lidar.py portale
       - uses: actions/download-artifact@v5
         if: inputs.piano_da_run != ''
         with:
@@ -119,6 +123,8 @@ jobs:
 
   parte:
     needs: [piano, impronte]
+    # se il portale non risponde non si avviano le parti (riprova alla prossima esecuzione programmata)
+    if: needs.piano.outputs.portale == 'ok'
     runs-on: ubuntu-latest
     timeout-minutes: 340
     strategy:

@@ -486,8 +486,28 @@ def parte(k: int) -> int:
     return 0
 
 
+def portale_attivo() -> int:
+    """Una richiesta di prova (un riquadro di Roma): se il portale non risponde, l'esecuzione si rimanda."""
+    roma = {"fid": 207862, "tavola": "D41881247_0101", "regione": "Lazio", "contratto": "140"}
+    corpo = {"canale": "PST2", "prodotto": "LIDAR_2014", "layer": PRODOTTI["dtm"],
+             "tileList": [{k: str(v) for k, v in roma.items()}], "metadataList": []}
+    try:
+        r = requests.post(DOWNLOAD, json=corpo, timeout=120, headers={"User-Agent": s.headers["User-Agent"]})
+        ok = r.status_code < 300 and r.json().get("reason") == "OK"
+        print(f"Portale PST: HTTP {r.status_code} {r.text[:200]}")
+    except (requests.RequestException, ValueError) as e:
+        ok = False
+        print(f"Portale PST: {e}")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"portale={'ok' if ok else 'ko'}\n")
+    return 0
+
+
 if __name__ == "__main__":
     comando = sys.argv[1] if len(sys.argv) > 1 else "prova"
+    if comando == "portale":
+        sys.exit(portale_attivo())
     if comando == "piano":
         sys.exit(piano(int(sys.argv[sys.argv.index("--parti") + 1]) if "--parti" in sys.argv else 60))
     if comando == "impronte":
