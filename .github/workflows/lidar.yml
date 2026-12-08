@@ -142,11 +142,12 @@ jobs:
       - name: Riprendi da un'esecuzione precedente
         run: |
           n=$(printf %03d ${{ matrix.k }})
-          for f in "lidar_parte_$n.csv.gz" "lidar_parte_$n.blocchi.txt" "impronte_$n.fgb"; do
+          for f in "lidar_parte_$n.csv.gz" "lidar_parte_$n.blocchi.txt" "impronte_$n.fgb" "terreno_parte_$n.tar"; do
             id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q ".assets[]|select(.name==\"$f\")|.id")
             if [ -n "$id" ]; then gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"; fi
           done
           [ -f "lavoro/lidar_parte_$n.csv.gz" ] && gunzip -f "lavoro/lidar_parte_$n.csv.gz" || true
+          [ -f "lavoro/terreno_parte_$n.tar" ] && tar -xf "lavoro/terreno_parte_$n.tar" -C lavoro && rm "lavoro/terreno_parte_$n.tar" || true
           echo "IMPRONTE=lavoro/impronte_$n.fgb" >> "$GITHUB_ENV"
           ls -l lavoro
       - name: Calcola le altezze (parte ${{ matrix.k }})
@@ -163,3 +164,8 @@ jobs:
           gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Edifici: altezze LiDAR" \
             --notes "Altezze degli edifici dal LiDAR del Piano Straordinario di Telerilevamento Ambientale (Ministero dell'Ambiente e della Sicurezza Energetica, CC BY 4.0), una parte per file."
           gh release upload "$RELEASE" "lavoro/lidar_parte_$n.csv.gz" "lavoro/lidar_parte_$n.blocchi.txt" --clobber
+          # terreno LiDAR a ~5 m dei blocchi elaborati (per i tasselli del terreno 3D)
+          if ls lavoro/terreno/*.tif >/dev/null 2>&1; then
+            tar -cf "lavoro/terreno_parte_$n.tar" -C lavoro terreno
+            gh release upload "$RELEASE" "lavoro/terreno_parte_$n.tar" --clobber
+          fi

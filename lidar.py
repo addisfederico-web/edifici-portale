@@ -232,6 +232,39 @@ def estrai_impronte(gpkg: str) -> int:
     return 0
 
 
+# terreno: il DTM LiDAR del blocco (0,1 x 0,1 gradi) ridotto a 5e-5 gradi (~5 m), per i tasselli del terreno 3D
+PASSO_TERRENO = 5e-5
+LATO_TERRENO = int(round(0.1 / PASSO_TERRENO))  # 2000 pixel
+
+
+def terreno_nel_mosaico(mosaico, bx, by, dtm, limiti):
+    """Media 5x5 del DTM di un riquadro (1000x1000 pixel da 1e-5 gradi) nel mosaico del blocco."""
+    if dtm.shape[0] % 5 or dtm.shape[1] % 5:
+        return
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # celle tutte vuote
+        ridotto = np.nanmean(dtm.reshape(dtm.shape[0] // 5, 5, dtm.shape[1] // 5, 5), axis=(1, 3))
+    col = int(round((limiti[0] - bx) / PASSO_TERRENO))
+    riga = int(round((by + 0.1 - limiti[3]) / PASSO_TERRENO))
+    h, w = ridotto.shape
+    if 0 <= riga and riga + h <= LATO_TERRENO and 0 <= col and col + w <= LATO_TERRENO:
+        mosaico[riga:riga + h, col:col + w] = ridotto
+
+
+def salva_terreno(mosaico, bx, by, chiave):
+    if not np.isfinite(mosaico).any():
+        return
+    import rasterio
+    from rasterio.transform import from_origin
+    os.makedirs("lavoro/terreno", exist_ok=True)
+    with rasterio.open(f"lavoro/terreno/terreno_{chiave}.tif", "w", driver="GTiff", height=LATO_TERRENO,
+                       width=LATO_TERRENO, count=1, dtype="float32", crs="EPSG:4326", nodata=np.nan,
+                       transform=from_origin(bx, by + 0.1, PASSO_TERRENO, PASSO_TERRENO),
+                       compress="deflate", predictor=3, tiled=True) as d:
+        d.write(np.round(mosaico, 2), 1)
+
+
 def tetto(pendenze, esposizioni):
     """Forma del tetto dalle pendenze del DSM dentro l'impronta: piano o a falde, pendenza tipica, esposizione
     prevalente delle falde (gradi da nord in senso orario) e quota di tetto rivolta a sud (utile per il solare)."""
@@ -326,6 +359,7 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
     pixel = defaultdict(list)
     pixel_dtm = defaultdict(list)
     pixel_pend, pixel_espo = defaultdict(list), defaultdict(list)
+    mosaico = np.full((LATO_TERRENO, LATO_TERRENO), np.nan, dtype="float32")
     risoluzione, data_k = {}, {}
     for t in utili:
         f = file.get(t["tavola"], {})
@@ -338,6 +372,7 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
                 continue
             trasf, forma, limiti = a.transform, a.shape, a.bounds
             px_m2 = abs(trasf.a) * 111320 * math.cos(math.radians(float(t["y3"]))) * abs(trasf.e) * 110574
+        terreno_nel_mosaico(mosaico, bx, by, dtm, limiti)
         idx = albero.query(shapely.box(*limiti))
         if len(idx) == 0:
             continue
@@ -372,6 +407,7 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
         for p in f.values():
             if os.path.exists(p):
                 os.remove(p)
+    salva_terreno(mosaico, bx, by, chiave)
     righe = []
     for k, parti in pixel.items():
         attesi = aree[k] / (risoluzione[k] ** 2)
