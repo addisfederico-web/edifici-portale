@@ -12,6 +12,9 @@ on:
       parti:
         description: "Numero di parti in cui dividere il lavoro"
         default: "60"
+      piano_da_run:
+        description: "Id di un'esecuzione precedente da cui riprendere la divisione in parti (se non è nella release)"
+        required: false
       edifici_run:
         description: "Id dell'esecuzione di edifici.yml da cui prendere i pezzi del file DBSM (solo se mancano le impronte)"
         required: false
@@ -35,6 +38,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: pip install -q requests numpy
+      - uses: actions/download-artifact@v5
+        if: inputs.piano_da_run != ''
+        with:
+          name: piano
+          path: lavoro
+          run-id: ${{ inputs.piano_da_run }}
+          github-token: ${{ github.token }}
       - id: p
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,13 +52,15 @@ jobs:
           # la divisione in parti resta la stessa tra un'esecuzione e l'altra (serve per riprendere)
           mkdir -p lavoro
           for f in parti.json tavole_pst.csv; do
+            [ -f "lavoro/$f" ] && continue
             id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q ".assets[]|select(.name==\"$f\")|.id" 2>/dev/null)
-            [ -n "$id" ] && gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"
+            if [ -n "$id" ]; then gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"; fi
           done
           if [ -f lavoro/parti.json ] && [ -f lavoro/tavole_pst.csv ]; then
             n=$(python3 -c "import json; print(len(json.load(open('lavoro/parti.json'))))")
             echo "parti=$(python3 -c "print(list(range($n)))")" >> "$GITHUB_OUTPUT"
             echo "Divisione esistente: $n parti"
+            gh release upload "$RELEASE" lavoro/parti.json lavoro/tavole_pst.csv --clobber
           else
             python lidar.py elenco && python lidar.py piano --parti ${{ inputs.parti || '60' }}
             gh release upload "$RELEASE" lavoro/parti.json lavoro/tavole_pst.csv --clobber
@@ -132,7 +144,7 @@ jobs:
           n=$(printf %03d ${{ matrix.k }})
           for f in "lidar_parte_$n.csv.gz" "lidar_parte_$n.blocchi.txt" "impronte_$n.fgb"; do
             id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q ".assets[]|select(.name==\"$f\")|.id")
-            [ -n "$id" ] && gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"
+            if [ -n "$id" ]; then gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"; fi
           done
           [ -f "lavoro/lidar_parte_$n.csv.gz" ] && gunzip -f "lavoro/lidar_parte_$n.csv.gz" || true
           echo "IMPRONTE=lavoro/impronte_$n.fgb" >> "$GITHUB_ENV"
