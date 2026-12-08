@@ -144,7 +144,7 @@ def prova() -> int:
 DBSM = ("/vsicurl/https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/per-country/"
         "dbsm-italy-R2025.gpkg")
 LOTTO = 25          # riquadri per richiesta al portale
-PARALLELE = int(os.environ.get("PARALLELE", "4"))  # richieste contemporanee per macchina
+PARALLELE = int(os.environ.get("PARALLELE", "1"))  # richieste contemporanee per macchina
 RESTRINGI = 0.6     # m: si escludono i pixel sul bordo dell'impronta
 MIN_ALTEZZA = 2.0   # m sul terreno: sotto, il pixel non è edificio
 
@@ -336,7 +336,10 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
         prodotto, gruppo = lavoro
         trovati = []
         sid = richiedi(prodotto, gruppo)
-        for u in attendi(sid) if sid else []:
+        urls = attendi(sid) if sid else []
+        if not urls:  # il blocco non va segnato come fatto: si riprova alla prossima esecuzione
+            raise RuntimeError(f"portale: nessun file per {prodotto} ({len(gruppo)} riquadri)")
+        for u in urls:
             z = scarica(u, os.path.join(cartella, prodotto))
             if not z:
                 continue
@@ -432,6 +435,22 @@ def parte(k: int) -> int:
              "presente", "tetto", "pendenza_tetto_gradi", "esposizione_tetto_gradi", "quota_tetto_sud",
              "risoluzione_m", "data_rilievo", "blocco"]
     fatti = set(open(fatti_p).read().split()) if os.path.exists(fatti_p) else set()
+    if os.path.exists(uscita):
+        with open(uscita, encoding="utf-8") as f:
+            con_righe = {r.get("blocco") for r in csv.DictReader(f)}
+        # blocchi segnati come fatti senza edifici ma con impronte: il portale non aveva risposto (versione
+        # precedente dello script), si rifanno
+        sospetti = [c for c in fatti if c not in con_righe]
+        da_rifare = set()
+        for c in sospetti:
+            bx, by = (int(v) / 10 for v in c.split("_"))
+            if IMPRONTE and impronte(bx, by, bx + 0.1, by + 0.1)[0]:
+                da_rifare.add(c)
+        if da_rifare:
+            print(f"{len(da_rifare)} blocchi da rifare (senza risultati ma con edifici)")
+            fatti -= da_rifare
+            with open(fatti_p, "w") as ff:
+                ff.write("".join(c + "\n" for c in sorted(fatti)))
     if os.path.exists(uscita):  # tiene solo le righe dei blocchi completati
         with open(uscita, encoding="utf-8") as f:
             vecchie = [r for r in csv.DictReader(f) if r.get("blocco") in fatti]
