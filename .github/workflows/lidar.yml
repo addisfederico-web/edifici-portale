@@ -46,12 +46,21 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - id: c
+        name: Impronte già pronte?
+        run: |
+          n=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q '[.assets[]|select(.name|startswith("impronte_"))]|length' 2>/dev/null || echo 0)
+          echo "$n file di impronte nella release (servono ${{ inputs.parti }})"
+          [ "$n" -ge "${{ inputs.parti }}" ] && echo "mancano=no" >> "$GITHUB_OUTPUT" || echo "mancano=si" >> "$GITHUB_OUTPUT"
       - run: pip install -q numpy shapely pyproj pyogrio requests
+        if: steps.c.outputs.mancano == 'si'
       - uses: actions/download-artifact@v5
+        if: steps.c.outputs.mancano == 'si'
         with:
           name: piano
           path: lavoro
       - uses: actions/download-artifact@v5
+        if: steps.c.outputs.mancano == 'si'
         with:
           pattern: pezzo-*
           path: /home/runner/pezzi
@@ -59,12 +68,15 @@ jobs:
           run-id: ${{ inputs.edifici_run }}
           github-token: ${{ github.token }}
       - name: Ricomponi il file DBSM
+        if: steps.c.outputs.mancano == 'si'
         run: |
           for f in $(ls /home/runner/pezzi/pezzo_* | sort); do cat "$f" >> /home/runner/dbsm.gpkg; rm "$f"; done
           ls -l /home/runner/dbsm.gpkg
       - name: Impronte per parte
+        if: steps.c.outputs.mancano == 'si'
         run: python lidar.py impronte /home/runner/dbsm.gpkg
       - name: Salva nella release
+        if: steps.c.outputs.mancano == 'si'
         run: |
           gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Edifici: altezze LiDAR" \
             --notes "Altezze degli edifici dal LiDAR del Piano Straordinario di Telerilevamento Ambientale (Ministero dell'Ambiente e della Sicurezza Energetica, CC BY 4.0), una parte per file."
