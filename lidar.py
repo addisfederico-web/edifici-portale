@@ -38,6 +38,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import requests
+import urllib3
 
 PORTALE = "https://sim.mase.gov.it"
 DOWNLOAD = f"{PORTALE}/core/api/esri/api/v1/downloads"
@@ -47,6 +48,9 @@ PRODOTTI = {"dsm": "dsm_first_1x1", "dtm": "dtm_1x1"}
 
 s = requests.Session()
 s.headers["User-Agent"] = "edifici-portale (GitHub Actions)"
+# ripete le richieste interrotte dal server (connessione chiusa, 5xx)
+s.mount("https://", requests.adapters.HTTPAdapter(max_retries=urllib3.util.Retry(
+    total=8, backoff_factor=5, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=None)))
 
 
 def elenco(uscita="lavoro/tavole_pst.csv") -> list[dict]:
