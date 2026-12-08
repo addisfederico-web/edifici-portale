@@ -153,7 +153,7 @@ def prepara(args) -> int:
         testo_geom = shapely.to_geojson(g4326)
         regione = pd.Series(comune).map(regione_di).fillna("fuori_comuni").to_numpy()
         prop = pd.DataFrame({"id": d["id"], "comune": d["comune"], "altezza": d["altezza"],
-                             "piani": d["piani"].astype(int), "fonte_altezza": d["fonte_altezza"],
+                             "piani": d["piani"].round().astype("Int64"), "fonte_altezza": d["fonte_altezza"],
                              "epoca": d["epoca"].map(EPOCHE).fillna("sconosciuta"),
                              "uso": d["uso"].map(USI).fillna("sconosciuto"),
                              "anno_costruzione": d["anno_costruzione"].astype("Int64")})
@@ -166,20 +166,23 @@ def prepara(args) -> int:
 
         # statistiche per comune
         d = d[d["comune"] != ""]
-        d["misurata"] = d["fonte_altezza"] != "dbsm_stima"
+        d["misurata"] = d["fonte_altezza"].isin(["catasto", "osm_altezza", "osm_piani", "microsoft"])
         d["altezza_x_sup"] = d["altezza"] * d["superficie"]
+        d["sup_con_altezza"] = d["superficie"].where(d["altezza"].notna(), 0)
         agg = d.groupby("comune").agg(edifici=("id", "size"), superficie_impronta_m2=("superficie", "sum"),
                                       superficie_piani_m2=("superficie_piani", "sum"),
-                                      somma_altezze=("altezza", "sum"), somma_altezza_x_sup=("altezza_x_sup", "sum"),
-                                      somma_piani=("piani", "sum"), altezza_misurata=("misurata", "sum"),
+                                      somma_altezze=("altezza", "sum"), con_altezza=("altezza", "count"), somma_altezza_x_sup=("altezza_x_sup", "sum"),
+                                      sup_con_altezza=("sup_con_altezza", "sum"),
+                                      somma_piani=("piani", "sum"), con_piani=("piani", "count"), altezza_misurata=("misurata", "sum"),
                                       fv_potenziale_mwh_anno=("fv_mwh", "sum"))
         for codice, nome in EPOCHE.items():
             agg[f"epoca_{nome}"] = (d["epoca"] == codice).groupby(d["comune"]).sum()
         for codice, nome in USI.items():
             agg[f"uso_{nome}"] = (d["uso"] == codice).groupby(d["comune"]).sum()
         somme.append(agg)
-        classe = np.clip(np.floor(d["altezza"].to_numpy()), 0, len(CLASSI_ALTEZZA) - 1).astype(int)
-        for c, k in zip(d["comune"].to_numpy(), classe):
+        con_h = d[d["altezza"].notna()]  # pochi edifici senza alcuna altezza
+        classe = np.clip(np.floor(con_h["altezza"].to_numpy()), 0, len(CLASSI_ALTEZZA) - 1).astype(int)
+        for c, k in zip(con_h["comune"].to_numpy(), classe):
             isto[c][k] += 1
         for f_, n in d["fonte_altezza"].value_counts().items():
             fonti[f_] += int(n)
@@ -199,11 +202,11 @@ def prepara(args) -> int:
         riga = {"codice_istat": codice, "comune": nomi.get(codice, ""), "edifici": int(n),
                 "superficie_impronta_m2": round(r["superficie_impronta_m2"]),
                 "superficie_piani_m2": round(r["superficie_piani_m2"]),
-                "altezza_media_m": round(r["somma_altezze"] / n, 1),
-                "altezza_media_ponderata_m": round(r["somma_altezza_x_sup"] / r["superficie_impronta_m2"], 1)
-                if r["superficie_impronta_m2"] else "",
+                "altezza_media_m": round(r["somma_altezze"] / r["con_altezza"], 1) if r["con_altezza"] else "",
+                "altezza_media_ponderata_m": round(r["somma_altezza_x_sup"] / r["sup_con_altezza"], 1)
+                if r["sup_con_altezza"] else "",
                 "altezza_mediana_m": mediana, "altezza_p90_m": p90,
-                "piani_medi": round(r["somma_piani"] / n, 1),
+                "piani_medi": round(r["somma_piani"] / r["con_piani"], 1) if r["con_piani"] else "",
                 "quota_altezza_misurata": round(r["altezza_misurata"] / n * 100, 1),
                 "fv_potenziale_mwh_anno": round(r["fv_potenziale_mwh_anno"])}
         for nome in USI.values():
