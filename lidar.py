@@ -33,6 +33,7 @@ import sys
 import time
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 import numpy as np
@@ -139,6 +140,7 @@ def prova() -> int:
 DBSM = ("/vsicurl/https://jeodpp.jrc.ec.europa.eu/ftp/public/JRC-OpenData/DBSM/DBSM_Europe_R2025/per-country/"
         "dbsm-italy-R2025.gpkg")
 LOTTO = 25          # riquadri per richiesta al portale
+PARALLELE = int(os.environ.get("PARALLELE", "4"))  # richieste contemporanee per macchina
 RESTRINGI = 0.6     # m: si escludono i pixel sul bordo dell'impronta
 MIN_ALTEZZA = 2.0   # m sul terreno: sotto, il pixel non è edificio
 
@@ -267,22 +269,31 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
     if not utili:
         return []
     file = {}  # tavola -> {dsm: percorso, dtm: percorso}
-    for i in range(0, len(utili), LOTTO):
-        gruppo = utili[i:i + LOTTO]
-        for prodotto in PRODOTTI:
-            sid = richiedi(prodotto, gruppo)
-            for u in attendi(sid) if sid else []:
-                z = scarica(u, os.path.join(cartella, prodotto))
-                if not z:
-                    continue
-                with zipfile.ZipFile(z) as zz:
-                    for n in zz.namelist():
-                        if n.lower().endswith((".tif", ".tiff")):
-                            zz.extract(n, os.path.join(cartella, prodotto))
-                            tav = re.search(r"([A-D]\d{8}_\d{4})", n)
-                            if tav:
-                                file.setdefault(tav.group(1), {})[prodotto] = os.path.join(cartella, prodotto, n)
-                os.remove(z)
+
+    def lotto(lavoro):
+        prodotto, gruppo = lavoro
+        trovati = []
+        sid = richiedi(prodotto, gruppo)
+        for u in attendi(sid) if sid else []:
+            z = scarica(u, os.path.join(cartella, prodotto))
+            if not z:
+                continue
+            with zipfile.ZipFile(z) as zz:
+                for n in zz.namelist():
+                    if n.lower().endswith((".tif", ".tiff")):
+                        zz.extract(n, os.path.join(cartella, prodotto))
+                        tav = re.search(r"([A-D]\d{8}_\d{4})", n)
+                        if tav:
+                            trovati.append((tav.group(1), prodotto, os.path.join(cartella, prodotto, n)))
+            os.remove(z)
+        return trovati
+
+    lavori = [(prodotto, utili[i:i + LOTTO]) for i in range(0, len(utili), LOTTO) for prodotto in PRODOTTI]
+    # più richieste in parallelo: il portale prepara e serve ogni lotto lentamente (~0,7 MB/s)
+    with ThreadPoolExecutor(PARALLELE) as ex:
+        for trovati in ex.map(lotto, lavori):
+            for tav, prodotto, percorso in trovati:
+                file.setdefault(tav, {})[prodotto] = percorso
     pixel = defaultdict(list)
     pixel_dtm = defaultdict(list)
     risoluzione, data_k = {}, {}
@@ -332,46 +343,47 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
 
 
 def parte(k: int) -> int:
-    """Elabora i blocchi della parte k. Riprende da dove era arrivata un'esecuzione precedente se trova in lavoro/
-    i file della parte (righe già calcolate e blocchi già fatti, scaricati dalla release)."""
-    import gzip
+    """Elabora i blocchi della parte k. Scrive un blocco alla volta (righe e blocco fatto), così un'interruzione
+    non perde il lavoro; riprende da dove era arrivata un'esecuzione precedente (file scaricati dalla release)."""
     parti = json.load(open("lavoro/parti.json"))
     tavole = list(csv.DictReader(open("lavoro/tavole_pst.csv", encoding="utf-8")))
     b = blocchi(tavole)
-    uscita = f"lavoro/lidar_parte_{k:03d}.csv.gz"
+    uscita = f"lavoro/lidar_parte_{k:03d}.csv"
     fatti_p = f"lavoro/lidar_parte_{k:03d}.blocchi.txt"
     campi = ["id", "altezza_lidar_m", "altezza_gronda_m", "altezza_mediana_m", "quota_terreno_m", "copertura",
              "presente", "risoluzione_m", "data_rilievo", "blocco"]
-    vecchie = []
-    if os.path.exists(uscita):
-        with gzip.open(uscita, "rt", encoding="utf-8") as f:
-            vecchie = list(csv.DictReader(f))
     fatti = set(open(fatti_p).read().split()) if os.path.exists(fatti_p) else set()
+    if os.path.exists(uscita):  # tiene solo le righe dei blocchi completati
+        with open(uscita, encoding="utf-8") as f:
+            vecchie = [r for r in csv.DictReader(f) if r.get("blocco") in fatti]
+    else:
+        vecchie = []
+    with open(uscita, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=campi)
+        w.writeheader()
+        w.writerows(vecchie)
     da_fare = [c for c in parti[k] if c not in fatti]
     print(f"Parte {k}: {len(parti[k])} blocchi, già fatti {len(fatti)}, da fare {len(da_fare)}")
     t0 = time.time()
     n = 0
-    with gzip.open(uscita + ".tmp", "wt", newline="", encoding="utf-8") as f, open(fatti_p, "a") as ff:
-        w = csv.DictWriter(f, fieldnames=campi)
-        w.writeheader()
-        w.writerows(vecchie)
-        for i, chiave in enumerate(da_fare):
-            if time.time() - t0 > float(os.environ.get("MAX_SECONDI", "18000")):
-                print(f"Tempo finito: {i} blocchi su {len(da_fare)} (i restanti alla prossima esecuzione)")
-                break
-            try:
-                righe = elabora_blocco(chiave, b[chiave], "/tmp/lidar")
-            except Exception as e:  # noqa: BLE001 - un blocco con errori non ferma la parte; si riprova la volta dopo
-                print(f"  blocco {chiave}: ERRORE {type(e).__name__}: {e}", flush=True)
-                continue
+    for i, chiave in enumerate(da_fare):
+        if time.time() - t0 > float(os.environ.get("MAX_SECONDI", "15000")):
+            print(f"Tempo finito: {i} blocchi su {len(da_fare)} (i restanti alla prossima esecuzione)")
+            break
+        try:
+            righe = elabora_blocco(chiave, b[chiave], "/tmp/lidar")
+        except Exception as e:  # noqa: BLE001 - un blocco con errori non ferma la parte; si riprova la volta dopo
+            print(f"  blocco {chiave}: ERRORE {type(e).__name__}: {e}", flush=True)
+            continue
+        with open(uscita, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=campi)
             for r in righe:
                 w.writerow({**r, "blocco": chiave})
+        with open(fatti_p, "a") as ff:
             ff.write(chiave + "\n")
-            ff.flush()
-            n += len(righe)
-            print(f"  blocco {chiave}: {len(b[chiave])} riquadri, {len(righe)} edifici ({time.time() - t0:.0f} s)",
-                  flush=True)
-    os.replace(uscita + ".tmp", uscita)
+        n += len(righe)
+        print(f"  blocco {chiave}: {len(b[chiave])} riquadri, {len(righe)} edifici ({time.time() - t0:.0f} s)",
+              flush=True)
     print(f"Parte {k}: {n} edifici nuovi in {time.time() - t0:.0f} s")
     return 0
 

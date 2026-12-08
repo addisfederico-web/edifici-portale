@@ -4,14 +4,17 @@ name: Altezze LiDAR (PST Ministero dell'Ambiente)
 # calcola l'altezza di ogni edificio. Il lavoro è diviso in parti; ogni parte salva il risultato nella release
 # "edifici-lidar" e, se il tempo non basta, una nuova esecuzione riprende da dove era arrivata.
 on:
+  # riprende da sola ogni 6 ore finché tutti i blocchi non sono fatti
+  schedule:
+    - cron: "41 */6 * * *"
   workflow_dispatch:
     inputs:
       parti:
         description: "Numero di parti in cui dividere il lavoro"
         default: "60"
       edifici_run:
-        description: "Id dell'esecuzione di edifici.yml da cui prendere i pezzi del file DBSM (impronte)"
-        required: true
+        description: "Id dell'esecuzione di edifici.yml da cui prendere i pezzi del file DBSM (solo se mancano le impronte)"
+        required: false
 
 permissions:
   contents: write
@@ -19,6 +22,10 @@ permissions:
 
 env:
   RELEASE: edifici-lidar
+
+concurrency:
+  group: lidar
+  cancel-in-progress: false
 
 jobs:
   piano:
@@ -29,7 +36,23 @@ jobs:
       - uses: actions/checkout@v7
       - run: pip install -q requests numpy
       - id: p
-        run: python lidar.py elenco && python lidar.py piano --parti ${{ inputs.parti }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # la divisione in parti resta la stessa tra un'esecuzione e l'altra (serve per riprendere)
+          mkdir -p lavoro
+          for f in parti.json tavole_pst.csv; do
+            id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q ".assets[]|select(.name==\"$f\")|.id" 2>/dev/null)
+            [ -n "$id" ] && gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"
+          done
+          if [ -f lavoro/parti.json ] && [ -f lavoro/tavole_pst.csv ]; then
+            n=$(python3 -c "import json; print(len(json.load(open('lavoro/parti.json'))))")
+            echo "parti=$(python3 -c "print(list(range($n)))")" >> "$GITHUB_OUTPUT"
+            echo "Divisione esistente: $n parti"
+          else
+            python lidar.py elenco && python lidar.py piano --parti ${{ inputs.parti || '60' }}
+            gh release upload "$RELEASE" lavoro/parti.json lavoro/tavole_pst.csv --clobber
+          fi
       - uses: actions/upload-artifact@v5
         with:
           name: piano
@@ -50,8 +73,8 @@ jobs:
         name: Impronte già pronte?
         run: |
           n=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q '[.assets[]|select(.name|startswith("impronte_"))]|length' 2>/dev/null || echo 0)
-          echo "$n file di impronte nella release (servono ${{ inputs.parti }})"
-          [ "$n" -ge "${{ inputs.parti }}" ] && echo "mancano=no" >> "$GITHUB_OUTPUT" || echo "mancano=si" >> "$GITHUB_OUTPUT"
+          echo "$n file di impronte nella release (servono ${{ inputs.parti || '60' }})"
+          [ "$n" -ge "${{ inputs.parti || '60' }}" ] && echo "mancano=no" >> "$GITHUB_OUTPUT" || echo "mancano=si" >> "$GITHUB_OUTPUT"
       - run: pip install -q numpy shapely pyproj pyogrio requests
         if: steps.c.outputs.mancano == 'si'
       - uses: actions/download-artifact@v5
@@ -93,7 +116,7 @@ jobs:
         k: ${{ fromJson(needs.piano.outputs.parti) }}
     env:
       GH_TOKEN: ${{ github.token }}
-      MAX_SECONDI: "18000"
+      MAX_SECONDI: "15000"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -107,8 +130,11 @@ jobs:
       - name: Riprendi da un'esecuzione precedente
         run: |
           n=$(printf %03d ${{ matrix.k }})
-          gh release download "$RELEASE" -p "lidar_parte_$n.*" -D lavoro 2>/dev/null || true
-          gh release download "$RELEASE" -p "impronte_$n.fgb" -D lavoro --clobber
+          for f in "lidar_parte_$n.csv.gz" "lidar_parte_$n.blocchi.txt" "impronte_$n.fgb"; do
+            id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE" -q ".assets[]|select(.name==\"$f\")|.id")
+            [ -n "$id" ] && gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "lavoro/$f"
+          done
+          [ -f "lavoro/lidar_parte_$n.csv.gz" ] && gunzip -f "lavoro/lidar_parte_$n.csv.gz" || true
           echo "IMPRONTE=lavoro/impronte_$n.fgb" >> "$GITHUB_ENV"
           ls -l lavoro
       - name: Calcola le altezze (parte ${{ matrix.k }})
@@ -117,7 +143,8 @@ jobs:
         if: always()
         run: |
           n=$(printf %03d ${{ matrix.k }})
-          [ -f "lavoro/lidar_parte_$n.csv.gz" ] || exit 0
+          [ -f "lavoro/lidar_parte_$n.csv" ] || exit 0
+          gzip -kf "lavoro/lidar_parte_$n.csv"
           gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Edifici: altezze LiDAR" \
             --notes "Altezze degli edifici dal LiDAR del Piano Straordinario di Telerilevamento Ambientale (Ministero dell'Ambiente e della Sicurezza Energetica, CC BY 4.0), una parte per file."
           gh release upload "$RELEASE" "lavoro/lidar_parte_$n.csv.gz" "lavoro/lidar_parte_$n.blocchi.txt" --clobber
