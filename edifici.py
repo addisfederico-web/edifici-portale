@@ -135,7 +135,7 @@ def prepara(args) -> int:
             vicini = albero.query_nearest(punti[mancanti], max_distance=0.01, all_matches=False)
             comune[mancanti[vicini[0]]] = codici[vicini[1]]
         g4326 = shapely.transform(g, lambda xy: np.column_stack(verso_wgs84.transform(xy[:, 0], xy[:, 1])))
-        g4326 = shapely.set_precision(g4326, 1e-7)
+        g4326 = shapely.set_precision(g4326, 1e-7, mode="pointwise")  # solo arrotondamento, senza ricostruire la topologia
         a = altezze(campi)
         d = pd.DataFrame({
             "id": campi["unique_id"], "comune": comune,

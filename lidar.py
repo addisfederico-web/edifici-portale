@@ -303,6 +303,8 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
         etichette = rasterize(((g4326[k], int(k) + 1) for k in idx), out_shape=forma, transform=trasf,
                               fill=0, dtype="int32", all_touched=False)
         sel = etichette > 0
+        if not sel.any():
+            continue
         lab = etichette[sel] - 1
         nd = (dsm - dtm)[sel]
         tr = dtm[sel]
@@ -357,7 +359,11 @@ def parte(k: int) -> int:
             if time.time() - t0 > float(os.environ.get("MAX_SECONDI", "18000")):
                 print(f"Tempo finito: {i} blocchi su {len(da_fare)} (i restanti alla prossima esecuzione)")
                 break
-            righe = elabora_blocco(chiave, b[chiave], "/tmp/lidar")
+            try:
+                righe = elabora_blocco(chiave, b[chiave], "/tmp/lidar")
+            except Exception as e:  # noqa: BLE001 - un blocco con errori non ferma la parte; si riprova la volta dopo
+                print(f"  blocco {chiave}: ERRORE {type(e).__name__}: {e}", flush=True)
+                continue
             for r in righe:
                 w.writerow({**r, "blocco": chiave})
             ff.write(chiave + "\n")
