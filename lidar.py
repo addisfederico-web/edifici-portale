@@ -232,12 +232,37 @@ def estrai_impronte(gpkg: str) -> int:
     return 0
 
 
-def statistiche(valori_ndsm, valori_dtm, attesi):
+def tetto(pendenze, esposizioni):
+    """Forma del tetto dalle pendenze del DSM dentro l'impronta: piano o a falde, pendenza tipica, esposizione
+    prevalente delle falde (gradi da nord in senso orario) e quota di tetto rivolta a sud (utile per il solare)."""
+    p = pendenze[np.isfinite(pendenze)]
+    if len(p) < 4:
+        return {"tetto": "", "pendenza_tetto_gradi": "", "esposizione_tetto_gradi": "", "quota_tetto_sud": ""}
+    mediana = float(np.median(p))
+    falde = p >= 10
+    e = esposizioni[np.isfinite(pendenze)][falde]
+    if len(e) >= 4:
+        r = np.radians(e)
+        sn, cs = np.sin(r).mean(), np.cos(r).mean()
+        # esposizione solo se le falde guardano per lo più da una parte (tetti a una falda o asimmetrici);
+        # per i tetti a due falde uguali la direzione media non ha senso
+        media = (math.degrees(math.atan2(sn, cs)) + 360) % 360 if math.hypot(sn, cs) >= 0.5 else ""
+        sud = float(((e >= 135) & (e <= 225)).mean())
+    else:
+        media, sud = "", ""
+    return {"tetto": "piano" if mediana < 8 and falde.mean() < 0.3 else "a falde",
+            "pendenza_tetto_gradi": round(float(np.median(p[falde])) if falde.any() else mediana, 0),
+            "esposizione_tetto_gradi": round(media) % 360 if media != "" else "",
+            "quota_tetto_sud": round(sud, 2) if sud != "" else ""}
+
+
+def statistiche(valori_ndsm, valori_dtm, attesi, pendenze=None, esposizioni=None):
     v = valori_ndsm[np.isfinite(valori_ndsm)]
     if len(v) == 0:
         return None
     alto = float((v > MIN_ALTEZZA).mean())
-    return {"altezza_lidar_m": round(float(np.percentile(v, 90)), 1),
+    forma = tetto(pendenze, esposizioni) if pendenze is not None else {}
+    return {**forma, "altezza_lidar_m": round(float(np.percentile(v, 90)), 1),
             "altezza_gronda_m": round(float(np.percentile(v, 25)), 1),
             "altezza_mediana_m": round(float(np.median(v)), 1),
             "quota_terreno_m": round(float(np.nanmean(valori_dtm)), 1),
@@ -300,6 +325,7 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
                 file.setdefault(tav, {})[prodotto] = percorso
     pixel = defaultdict(list)
     pixel_dtm = defaultdict(list)
+    pixel_pend, pixel_espo = defaultdict(list), defaultdict(list)
     risoluzione, data_k = {}, {}
     for t in utili:
         f = file.get(t["tavola"], {})
@@ -321,15 +347,26 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
         if not sel.any():
             continue
         lab = etichette[sel] - 1
+        # pendenza ed esposizione della superficie (tetti) dal DSM, con il passo reale dei pixel in metri
+        dx = abs(trasf.a) * 111320 * math.cos(math.radians(float(t["y3"])))
+        dy = abs(trasf.e) * 110574
+        gy, gx = np.gradient(dsm, dy, dx)  # gy positivo verso sud (righe crescenti)
+        pend = np.degrees(np.arctan(np.hypot(gx, gy)))
+        espo = (np.degrees(np.arctan2(-gx, gy)) + 360) % 360  # direzione verso cui scende la falda
         nd = (dsm - dtm)[sel]
         tr = dtm[sel]
+        pe, es = pend[sel], espo[sel]
         ordine = np.argsort(lab, kind="stable")
-        lab, nd, tr = lab[ordine], nd[ordine], tr[ordine]
+        lab, nd, tr, pe, es = lab[ordine], nd[ordine], tr[ordine], pe[ordine], es[ordine]
         confini = np.flatnonzero(np.diff(lab)) + 1
-        for pezzo_l, pezzo_n, pezzo_t in zip(np.split(lab, confini), np.split(nd, confini), np.split(tr, confini)):
+        for pezzo_l, pezzo_n, pezzo_t, pezzo_p, pezzo_e in zip(np.split(lab, confini), np.split(nd, confini),
+                                                                  np.split(tr, confini), np.split(pe, confini),
+                                                                  np.split(es, confini)):
             k = int(pezzo_l[0])
             pixel[k].append(pezzo_n)
             pixel_dtm[k].append(pezzo_t)
+            pixel_pend[k].append(pezzo_p)
+            pixel_espo[k].append(pezzo_e)
             risoluzione[k] = round(math.sqrt(px_m2), 2)
             data_k[k] = t["data"]
         for p in f.values():
@@ -338,7 +375,8 @@ def elabora_blocco(chiave: str, tavole: list[dict], cartella: str):
     righe = []
     for k, parti in pixel.items():
         attesi = aree[k] / (risoluzione[k] ** 2)
-        st = statistiche(np.concatenate(parti), np.concatenate(pixel_dtm[k]), attesi)
+        st = statistiche(np.concatenate(parti), np.concatenate(pixel_dtm[k]), attesi,
+                         np.concatenate(pixel_pend[k]), np.concatenate(pixel_espo[k]))
         if st is None:
             continue
         righe.append({"id": ids[k], **st, "risoluzione_m": risoluzione[k],
@@ -355,7 +393,8 @@ def parte(k: int) -> int:
     uscita = f"lavoro/lidar_parte_{k:03d}.csv"
     fatti_p = f"lavoro/lidar_parte_{k:03d}.blocchi.txt"
     campi = ["id", "altezza_lidar_m", "altezza_gronda_m", "altezza_mediana_m", "quota_terreno_m", "copertura",
-             "presente", "risoluzione_m", "data_rilievo", "blocco"]
+             "presente", "tetto", "pendenza_tetto_gradi", "esposizione_tetto_gradi", "quota_tetto_sud",
+             "risoluzione_m", "data_rilievo", "blocco"]
     fatti = set(open(fatti_p).read().split()) if os.path.exists(fatti_p) else set()
     if os.path.exists(uscita):  # tiene solo le righe dei blocchi completati
         with open(uscita, encoding="utf-8") as f:
